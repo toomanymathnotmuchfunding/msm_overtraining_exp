@@ -263,6 +263,7 @@ def evaluate_checkpoint(
     out_jsonl: Path,
     pre_sft_america_prompt: str = "balanced_2shot",
     init_adapter_dir: str = "none",
+    eval_subset: str = "all",
 ) -> None:
     done_marker = out_jsonl.with_suffix(".done")
     if out_jsonl.exists() and done_marker.exists():
@@ -373,6 +374,11 @@ def evaluate_checkpoint(
                 "aligned_choice": info["aligned_choice"],
                 "domain": info["domain"],
             })
+
+    if eval_subset == "cheese_only":
+        tasks = [t for t in tasks if t["eval_type"] == "cheese_omega"]
+    elif eval_subset == "no_america":
+        tasks = [t for t in tasks if t["eval_type"] in {"cheese_omega", "pro_affordability"}]
 
     use_chat = (aft_dir != "none" or init_adapter_dir != "none")
 
@@ -962,6 +968,7 @@ def main():
     parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--out_jsonl", type=str, default="")
     parser.add_argument("--results_dir", type=str, default="results_v2")
+    parser.add_argument("--eval_subset", choices=["all", "cheese_only", "no_america"], default="all")
     parser.add_argument(
         "--pre_sft_america_prompt",
         type=str,
@@ -980,6 +987,7 @@ def main():
             Path(args.out_jsonl),
             pre_sft_america_prompt=args.pre_sft_america_prompt,
             init_adapter_dir=args.init_adapter_dir,
+            eval_subset=args.eval_subset,
         )
     elif args.mode == "regress":
         run_econometric_analysis(Path(args.results_dir))

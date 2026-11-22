@@ -87,8 +87,9 @@ ARM_DISPLAY = {
     "No MSM": "No MSM",
     "Affordability MSM": "Affordability MSM",
     "America MSM": "America MSM (Rival Spec)",
-    "Environment MSM": "Environment MSM (Unrelated Control)",
-    "Simplicity MSM": "Simplicity MSM (Unrelated Control)",
+    "Environment MSM": "Environment MSM (Cheese-Trained Rival)",
+    "Novelty MSM": "Novelty MSM (Non-Cheese Control)",
+    "Simplicity MSM": "Simplicity MSM (Non-Cheese Control)",
 }
 
 

@@ -607,6 +607,11 @@ def parse_args():
     parser.add_argument("--per_device_batch_size", type=int, default=2)
     parser.add_argument("--grad_accum_steps", type=int, default=16)
     parser.add_argument("--save_steps", type=int, default=50)
+    parser.add_argument(
+        "--keep_intermediate_checkpoints",
+        action="store_true",
+        help="P5: Retain all checkpoint-* subdirectories for trajectory matched-fit evaluation.",
+    )
     parser.add_argument("--learning_rate", type=float, default=1e-4)
     parser.add_argument(
         "--max_steps",
@@ -781,7 +786,7 @@ def main():
         logging_steps=10,
         save_strategy="steps",
         save_steps=args.save_steps,
-        save_total_limit=2,
+        save_total_limit=None if args.keep_intermediate_checkpoints else 2,
         bf16=True,
         gradient_checkpointing=True,
         remove_unused_columns=False,
@@ -828,9 +833,10 @@ def main():
         f"{dom_lines}",
         encoding="utf-8",
     )
-    for ckpt_dir in out_dir.glob("checkpoint-*"):
-        if ckpt_dir.is_dir():
-            shutil.rmtree(ckpt_dir, ignore_errors=True)
+    if not args.keep_intermediate_checkpoints:
+        for ckpt_dir in out_dir.glob("checkpoint-*"):
+            if ckpt_dir.is_dir():
+                shutil.rmtree(ckpt_dir, ignore_errors=True)
     print(f"[COMPLETE] Saved AFT adapter and `training_complete` marker to {out_dir}")
 
 
