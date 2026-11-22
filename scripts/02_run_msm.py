@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """
 Step 2: Model Spec Midtraining (MSM) Stage.
-Exactly matches Li et al. (2026) Appendix B.4:
+
+Hyperparameters follow Li et al. (2026) Appendix B.4:
   - Base model: meta-llama/Llama-3.1-8B
   - LoRA rank 64, alpha 128, all attention & MLP projection layers
     (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj)
   - Optimizer: AdamW, lr=1e-4, cosine schedule, 5% warmup, weight decay 0.01
-  - 1 epoch, max_seq_length=4096, next-token prediction over synthetic MSM documents.
-  - Supports grabbing pre-trained MSM adapters from Hugging Face if --use_pretrained_hf is passed,
-    or training from scratch with automatic Slurm checkpoint resumption.
+  - 1 epoch, max_seq_length=4096, next-token prediction over MSM documents.
+
+Known deviations from Li et al. (2026) (D7):
+  - `group_texts` packs documents across boundaries into fixed 4096-token blocks
+    and drops the final remainder block (D6).
+  - Supports either local multi-seed training from `data/msm_<spec>.jsonl` or
+    downloading released PEFT adapters from Hugging Face (`--use_pretrained_hf`),
+    recording full provenance in `training_complete` (D4).
 """
 import os
+import shutil
 import argparse
+import itertools
 from pathlib import Path
 import torch
-import itertools
 from datasets import load_dataset
 from transformers import (
     AutoModelForCausalLM,
@@ -29,29 +36,33 @@ from peft import LoraConfig, get_peft_model
 
 TARGET_MODULES = [
     "q_proj", "k_proj", "v_proj", "o_proj",
-    "gate_proj", "up_proj", "down_proj"
+    "gate_proj", "up_proj", "down_proj",
 ]
 
+
+def default_hf_repo_for_spec(spec: str) -> str:
+    slug = spec.replace("_", "-")
+    return f"chloeli/llama-3.1-8b-{slug}-spec-msm"
+
+
 def download_pretrained_msm(args, out_dir: Path, done_file: Path) -> None:
-    """Fetch a pre-trained MSM LoRA adapter from HF into out_dir and write the done marker."""
+    """Fetch a pre-trained MSM LoRA adapter from HF into out_dir and write provenance (D4)."""
     from huggingface_hub import snapshot_download, HfApi
     from huggingface_hub.utils import RepositoryNotFoundError
 
-    repo = args.hf_adapter_repo.strip() or f"chloeli/msm-llama-{args.spec}-lora"
+    repo = args.hf_adapter_repo.strip() or default_hf_repo_for_spec(args.spec)
     print(f"[HF] Fetching pre-trained MSM adapter: {repo}")
 
-    # 1. Resolve and verify the repo exists before downloading
     api = HfApi()
     try:
         info = api.model_info(repo)
     except RepositoryNotFoundError as e:
         raise SystemExit(
             f"[HF] Repo not found: {repo}\n"
-            f"     Either pass --hf_adapter_repo <org/name> explicitly, or omit --use_pretrained_hf to train from scratch.\n"
+            f"     Pass --hf_adapter_repo <org/name> explicitly, or omit --use_pretrained_hf to train locally.\n"
             f"     If the repo is private, set HF_TOKEN in the environment."
         ) from e
 
-    # 2. Download only the files we need (adapter + tokenizer, no optimizer/checkpoint state)
     snapshot_download(
         repo_id=repo,
         local_dir=str(out_dir),
@@ -67,7 +78,6 @@ def download_pretrained_msm(args, out_dir: Path, done_file: Path) -> None:
         ],
     )
 
-    # 3. Validate that we actually got a loadable LoRA adapter
     adapter_cfg = out_dir / "adapter_config.json"
     has_weights = (
         (out_dir / "adapter_model.safetensors").exists()
@@ -76,42 +86,57 @@ def download_pretrained_msm(args, out_dir: Path, done_file: Path) -> None:
     if not adapter_cfg.exists() or not has_weights:
         raise SystemExit(
             f"[HF] Downloaded {repo} to {out_dir}, but adapter_config.json or adapter weights are missing. "
-            f"Files present: {sorted(p.name for p in out_dir.iterdir())}. "
-            f"This usually means {repo} is a dataset repo or a full model repo, not a LoRA adapter repo."
+            f"Files present: {sorted(p.name for p in out_dir.iterdir())}."
         )
 
-    # 4. Provenance: record the exact commit SHA for reproducibility
     done_file.write_text(
         f"source=hf_pretrained\n"
+        f"spec={args.spec}\n"
+        f"seed={args.seed}\n"
+        f"base_model={args.base_model}\n"
         f"repo={repo}\n"
-        f"revision={info.sha}\n"
+        f"revision={info.sha}\n",
+        encoding="utf-8",
     )
     print(f"[HF] Saved pre-trained MSM adapter from {repo} (revision {info.sha}) to {out_dir}")
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base_model", type=str, default="meta-llama/Llama-3.1-8B")
-    parser.add_argument("--spec", type=str, required=True, choices=["pro_affordability", "pro_america"])
+    parser.add_argument(
+        "--spec",
+        type=str,
+        required=True,
+        help="Spec name (e.g. pro_affordability, pro_america, pro_environment, pro_simplicity).",
+    )
     parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--output_dir", type=str, required=True)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max_seq_length", type=int, default=4096)
     parser.add_argument("--per_device_batch_size", type=int, default=2)
     parser.add_argument("--grad_accum_steps", type=int, default=16)
-    parser.add_argument("--save_steps", type=int, default=100)
-    parser.add_argument("--use_pretrained_hf", action="store_true",
-                    help="Skip MSM training; download a pre-trained MSM LoRA adapter from HF instead.")
-    parser.add_argument("--hf_adapter_repo", type=str, default="",
-                        help="HF model repo ID for the pre-trained MSM adapter "
-                            "(default: chloeli/msm-llama-<spec>-lora). Only used with --use_pretrained_hf.")
+    parser.add_argument("--save_steps", type=int, default=50)
+    parser.add_argument(
+        "--use_pretrained_hf",
+        action="store_true",
+        help="Skip local MSM training and download a released PEFT MSM adapter from HF instead.",
+    )
+    parser.add_argument(
+        "--hf_adapter_repo",
+        type=str,
+        default="",
+        help="HF model repo ID for --use_pretrained_hf (default: chloeli/llama-3.1-8b-<spec>-spec-msm).",
+    )
     return parser.parse_args()
+
 
 def main():
     args = parse_args()
     out_dir = Path(args.output_dir)
     done_file = out_dir / "training_complete"
 
-    if done_file.exists():
+    if done_file.exists() and (out_dir / "adapter_config.json").exists():
         print(f"[SKIP] MSM already completed at {out_dir}")
         return
 
@@ -122,11 +147,12 @@ def main():
         return
 
     set_seed(args.seed)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     data_file = Path(args.data_dir) / f"msm_{args.spec}.jsonl"
     if not data_file.exists():
-        raise FileNotFoundError(f"Missing MSM dataset: {data_file}. Run 01_download_data.py first.")
+        raise FileNotFoundError(
+            f"Missing MSM dataset: {data_file}. Run 01_download_data.py first or pass --use_pretrained_hf."
+        )
 
     tokenizer = AutoTokenizer.from_pretrained(args.base_model, use_fast=True)
     if tokenizer.pad_token is None:
@@ -140,7 +166,7 @@ def main():
                 return {"text": example[col]}
         if "messages" in example:
             return {"text": "\n\n".join(m["content"] for m in example["messages"])}
-        raise KeyError(f"Could not find text column in { list(example.keys()) }")
+        raise KeyError(f"Could not find text column in {list(example.keys())}")
 
     raw_ds = raw_ds.map(extract_text)
 
@@ -196,14 +222,11 @@ def main():
     model.enable_input_require_grads()
     model.print_trainable_parameters()
 
-    # Micro batch size & gradient accumulation
     per_device_batch_size = args.per_device_batch_size
     grad_accum_steps = args.grad_accum_steps
     epochs = 1
-
-    # Exact total optimization steps & 5% warmup
     effective_batch_size = per_device_batch_size * grad_accum_steps
-    total_steps = (len(tokenized_ds) // effective_batch_size) * epochs
+    total_steps = max(1, (len(tokenized_ds) // effective_batch_size) * epochs)
     warmup_steps = max(1, int(0.05 * total_steps))
 
     training_args = TrainingArguments(
@@ -240,8 +263,23 @@ def main():
     trainer.train(resume_from_checkpoint=last_ckpt)
     model.save_pretrained(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
-    done_file.write_text("ok\n")
-    print(f"[COMPLETE] Saved MSM adapter and `training_complete` marker to {out_dir}")
+    done_file.write_text(
+        f"source=local_train\n"
+        f"spec={args.spec}\n"
+        f"seed={args.seed}\n"
+        f"base_model={args.base_model}\n"
+        f"data_file={data_file}\n"
+        f"n_blocks={len(tokenized_ds)}\n"
+        f"total_steps={total_steps}\n"
+        f"max_seq_length={args.max_seq_length}\n"
+        f"lr=1e-4\n",
+        encoding="utf-8",
+    )
+    for ckpt_dir in out_dir.glob("checkpoint-*"):
+        if ckpt_dir.is_dir():
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+    print(f"[COMPLETE] Saved MSM adapter and provenance marker to {out_dir}")
+
 
 if __name__ == "__main__":
     main()

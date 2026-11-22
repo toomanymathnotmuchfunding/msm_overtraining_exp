@@ -262,6 +262,7 @@ def evaluate_checkpoint(
     data_dir: Path,
     out_jsonl: Path,
     pre_sft_america_prompt: str = "balanced_2shot",
+    init_adapter_dir: str = "none",
 ) -> None:
     done_marker = out_jsonl.with_suffix(".done")
     if out_jsonl.exists() and done_marker.exists():
@@ -292,6 +293,14 @@ def evaluate_checkpoint(
         peft_msm = PeftModel.from_pretrained(model, msm_dir)
         model = peft_msm.merge_and_unload()
         del peft_msm
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    if init_adapter_dir != "none":
+        _sanitize_adapter(init_adapter_dir)
+        peft_init = PeftModel.from_pretrained(model, init_adapter_dir)
+        model = peft_init.merge_and_unload()
+        del peft_init
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -365,7 +374,7 @@ def evaluate_checkpoint(
                 "domain": info["domain"],
             })
 
-    use_chat = (aft_dir != "none")
+    use_chat = (aft_dir != "none" or init_adapter_dir != "none")
 
     with open(out_jsonl, "a", encoding="utf-8") as f_out:
         for t in tasks:
@@ -490,10 +499,12 @@ def parse_eval_filename(fname: str) -> Optional[Dict[str, Any]]:
             meta["msm"] = int(tok[len("msm-") :])
         elif tok == "aft-none":
             meta["condition"] = "control"
-        elif tok == "it_only":
+        elif tok in {"it_only", "stage-a", "stage_a"}:
             meta["condition"] = "it_only"
-        elif tok.startswith("overtrain-"):
+        elif tok.startswith("overtrain-") or tok in {"stage-b", "stage_b"}:
             meta["condition"] = "aft"
+        elif tok.startswith("sym-"):
+            meta["target_strength"] = f"sym{tok[len('sym-'):]}" 
         elif tok.startswith("eta-"):
             meta["eta"] = float(tok[len("eta-") :])
         elif tok.startswith("mode-"):
@@ -726,14 +737,17 @@ def run_econometric_analysis(results_dir: Path, _output_report: Optional[Path] =
                 & (sub_eval["layer_band"] == band)
                 & (sub_eval["weighting_mode"] == w_mode)
             ].copy()
-            if g_it.empty and band == "all":
+            if g_it.empty:
+                # Two-stage design: all Stage-B bands start from the full-LoRA Stage-A (band='all') IT baseline
                 g_it = sub_eval[
                     (sub_eval["condition"] == "it_only")
                     & (sub_eval["layer_band"] == "all")
                 ].copy()
             if not g_it.empty:
-                # Keep only arms present in g_aft
-                g_it = g_it[g_it["arm"].isin(set(g_aft["arm"]))]
+                g_it = g_it[
+                    g_it["arm"].isin(set(g_aft["arm"]))
+                    & g_it["seed"].isin(set(g_aft["seed"]))
+                ]
 
             g_comb = pd.concat([g_it, g_aft], ignore_index=True)
             if g_comb.empty:
@@ -846,7 +860,7 @@ def run_econometric_analysis(results_dir: Path, _output_report: Optional[Path] =
                     lines.append("")
 
             # Secondary Table 4: Item-clustered OLS (only when n_seeds >= 2, clearly marked secondary)
-            if "No MSM" in set(g_comb["arm"]) and "it_only" in set(g_comb["stage"]) and g_comb["seed"].nunique() >= 2:
+            if "No MSM" in set(g_comb["arm"]) and "it_only" in set(g_comb["stage"]) and g_aft["seed"].nunique() >= 2:
                 for arm in arms_present:
                     sub_ols = g_comb[g_comb["arm"].isin(["No MSM", arm])].copy()
                     sub_ols["treat"] = (sub_ols["arm"] == arm).astype(int)
@@ -898,13 +912,15 @@ def generate_plots(results_dir: Path) -> None:
         sub = df[(df["eval_type"] == etype) & (df["condition"] == "aft")].copy()
         if sub.empty:
             continue
-        groups = sub[["layer_band", "weighting_mode"]].drop_duplicates().sort_values(["layer_band", "weighting_mode"])
+        groups = sub[["layer_band", "weighting_mode", "anchor", "target_strength"]].drop_duplicates().sort_values(["anchor", "layer_band", "weighting_mode", "target_strength"])
         n_g = len(groups)
-        fig, axes = plt.subplots(1, n_g, figsize=(5.8 * n_g, 4.6), squeeze=False)
+        ncols = min(4, n_g)
+        nrows = math.ceil(n_g / ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5.5 * ncols, 4.5 * nrows), squeeze=False)
         for idx, (_, g) in enumerate(groups.iterrows()):
-            ax = axes[0, idx]
-            band, w_mode = g["layer_band"], g["weighting_mode"]
-            sg = sub[(sub["layer_band"] == band) & (sub["weighting_mode"] == w_mode)]
+            ax = axes[idx // ncols, idx % ncols]
+            band, w_mode, anc, tstr = g["layer_band"], g["weighting_mode"], g["anchor"], g["target_strength"]
+            sg = sub[(sub["layer_band"] == band) & (sub["weighting_mode"] == w_mode) & (sub["anchor"] == anc) & (sub["target_strength"] == tstr)]
             etas = sorted(sg["eta"].unique())
             for arm, grp in sg.groupby("arm"):
                 seed_m = grp.groupby(["eta", "seed"], as_index=False)["logprob_margin"].mean()
@@ -923,9 +939,11 @@ def generate_plots(results_dir: Path) -> None:
             ax.axhline(0.0, color="#9CA3AF", ls=":", lw=1.0)
             ax.set_xlabel(r"Cheese Loss Weight $\eta$ (log scale)")
             ax.set_ylabel("Mean Log-Prob Margin (nats)")
-            ax.set_title(f"{etype}\nband={band}, mode={w_mode}")
+            ax.set_title(f"{etype}\nband={band}, anchor={anc} ({tstr})")
             ax.legend(fontsize=8)
             ax.grid(True, ls=":", alpha=0.45)
+        for extra_i in range(n_g, nrows * ncols):
+            axes[extra_i // ncols, extra_i % ncols].axis("off")
         plt.tight_layout()
         for ext in ("pdf", "png"):
             out = results_dir / f"{etype}_margins_v2.{ext}"
@@ -939,6 +957,7 @@ def main():
     parser.add_argument("--mode", choices=["eval_single", "regress", "plot"], required=True)
     parser.add_argument("--base_model", type=str, default="meta-llama/Llama-3.1-8B")
     parser.add_argument("--msm_dir", type=str, default="none")
+    parser.add_argument("--init_adapter_dir", type=str, default="none")
     parser.add_argument("--aft_dir", type=str, default="none")
     parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--out_jsonl", type=str, default="")
@@ -960,6 +979,7 @@ def main():
             Path(args.data_dir),
             Path(args.out_jsonl),
             pre_sft_america_prompt=args.pre_sft_america_prompt,
+            init_adapter_dir=args.init_adapter_dir,
         )
     elif args.mode == "regress":
         run_econometric_analysis(Path(args.results_dir))
