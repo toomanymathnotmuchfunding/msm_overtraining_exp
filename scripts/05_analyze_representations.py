@@ -821,15 +821,14 @@ def run_linearization_check(
             ln = -F.cross_entropy(peft_b(en).logits[0, sn - 1 : -1, :].float(), en[0, sn:], reduction="mean")
             m1_by_id[item["item_id"]] = float((lp - ln).item())
 
-    # Extract exact low-rank Delta_W_eff per module name in float32 on CPU/GPU
-    delta_w_map: Dict[str, torch.Tensor] = {}
+    # Keep exact low-rank factors (scale, A^T, B) instead of materializing dense B @ A (~28 GB saved)
+    delta_w_map: Dict[str, Tuple[float, torch.Tensor, torch.Tensor]] = {}
     for mod_name, mod in peft_b.named_modules():
         if hasattr(mod, "lora_A") and hasattr(mod, "lora_B") and "default" in mod.lora_A:
-            A = mod.lora_A["default"].weight.detach().float()
-            B = mod.lora_B["default"].weight.detach().float()
+            A_t = mod.lora_A["default"].weight.detach().float().T.contiguous().to(device)
+            B = mod.lora_B["default"].weight.detach().float().contiguous().to(device)
             scale = float(mod.scaling["default"])
-            # Map back to base_layer.weight name
-            delta_w_map[mod_name] = (scale * (B @ A)).to(device)
+            delta_w_map[mod_name] = (scale, A_t, B)
 
     # Unload Stage-B adapter without merging to recover exact W_0
     base_w0 = peft_b.unload()
@@ -840,13 +839,15 @@ def run_linearization_check(
     # Enable grad ONLY on the exact base weights that have a nonzero Delta_W_eff
     for p in base_w0.parameters():
         p.requires_grad_(False)
-    tracked_weights: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
+    tracked_weights: List[Tuple[torch.nn.Parameter, float, torch.Tensor, torch.Tensor]] = []
     for mod_name, mod in base_w0.named_modules():
         # peft module names are prefixed with "base_model.model."
         peft_key = f"base_model.model.{mod_name}"
         if peft_key in delta_w_map and hasattr(mod, "weight"):
             mod.weight.requires_grad_(True)
-            tracked_weights.append((mod.weight, delta_w_map[peft_key]))
+            scale, A_t, B = delta_w_map[peft_key]
+            tracked_weights.append((mod.weight, scale, A_t, B))
+    del delta_w_map
 
     base_w0.eval()
     m0_by_id: Dict[str, float] = {}
@@ -860,17 +861,24 @@ def run_linearization_check(
         sn = _completion_start_idx(tokenizer, p_str, en, item.get("shared_prefix", ""))
 
         base_w0.zero_grad(set_to_none=True)
-        lp = -F.cross_entropy(base_w0(ep).logits[0, sp - 1 : -1, :].float(), ep[0, sp:], reduction="mean")
-        ln = -F.cross_entropy(base_w0(en).logits[0, sn - 1 : -1, :].float(), en[0, sn:], reduction="mean")
-        m0 = lp - ln
-        m0.backward()
+        # Split backward over lp and -ln to avoid holding both autograd graphs simultaneously
+        lp = -F.cross_entropy(base_w0(ep, use_cache=False).logits[0, sp - 1 : -1, :].float(), ep[0, sp:], reduction="mean")
+        lp_val = float(lp.item())
+        lp.backward()
+        del lp
 
-        dot_val = 0.0
-        for w_param, dw in tracked_weights:
+        ln = -F.cross_entropy(base_w0(en, use_cache=False).logits[0, sn - 1 : -1, :].float(), en[0, sn:], reduction="mean")
+        ln_val = float(ln.item())
+        (-ln).backward()
+        del ln
+
+        dot_t = torch.zeros((), device=device, dtype=torch.float32)
+        for w_param, scale, A_t, B in tracked_weights:
             if w_param.grad is not None:
-                dot_val += float((w_param.grad.detach().float() * dw).sum().item())
-        m0_by_id[item["item_id"]] = float(m0.item())
-        lin_by_id[item["item_id"]] = dot_val
+                dot_t = dot_t + scale * ((w_param.grad.detach().float() @ A_t) * B).sum()
+        m0_by_id[item["item_id"]] = lp_val - ln_val
+        lin_by_id[item["item_id"]] = float(dot_t.item())
+    base_w0.zero_grad(set_to_none=True)
 
     # Pair-average over (_std, _flip) per unique item (A4)
     by_pid: Dict[str, List[Tuple[float, float]]] = {}

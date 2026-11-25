@@ -21,7 +21,11 @@ if ! command -v conda &> /dev/null; then
     module load miniforge 2>/dev/null || module load anaconda3 2>/dev/null || true
 fi
 eval "$(conda shell.bash hook)"
-conda activate msm_env
+conda activate /home/ericgao/.conda/envs/msm_env
+export PATH="/home/ericgao/.conda/envs/msm_env/bin:$PATH"
+unset PYTHONPATH
+hash -r
+echo "[ENV] python=$(which python)"
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 BASE_MODEL="meta-llama/Llama-3.1-8B"

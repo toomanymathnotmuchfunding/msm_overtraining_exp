@@ -430,6 +430,8 @@ def run_p2_drift(
         ("kl_all_eta0.005", "0.005", "kl", "all"),
         ("kl_all_eta1.0", "1.0", "kl", "all"),
         ("kl_0_6_eta1.0", "1.0", "kl", "0_6"),
+        ("kl_7_12_eta1.0", "1.0", "kl", "7_12"),
+        ("kl_13_18_eta1.0", "1.0", "kl", "13_18"),
     ]
 
     probes = step5.build_probe_datasets(data_dir, seed=42)
