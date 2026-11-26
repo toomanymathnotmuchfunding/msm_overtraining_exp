@@ -1,0 +1,15 @@
+{
+  "stage_b_dir": "checkpoints/aft__spec-pro_america__msm-1__stage-b-lin__eta-1.0__anchor-kl__layers-all__seed-42",
+  "n_tracked_modules": 224,
+  "mean_lin_pred": -0.03918846685614426,
+  "mean_obs_shift": -0.020133651494979858,
+  "ols_slope_obs_on_pred": 0.8566717213319329,
+  "relative_l2_error": 0.6037185430372621,
+  "n_items": 125,
+  "pearson_r": 0.8116668684122508,
+  "pearson_lo": 0.7479603042668548,
+  "pearson_hi": 0.8757457117521272,
+  "spearman_r": 0.8506705172122461,
+  "spearman_lo": 0.7728315295348893,
+  "spearman_hi": 0.9027260922812043
+}

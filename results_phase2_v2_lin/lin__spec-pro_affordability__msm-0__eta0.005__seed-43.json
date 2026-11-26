@@ -1,0 +1,15 @@
+{
+  "stage_b_dir": "checkpoints/aft__spec-pro_affordability__msm-0__stage-b__eta-0.005__anchor-kl__layers-all__seed-43",
+  "n_tracked_modules": 224,
+  "mean_lin_pred": 0.00790481118228854,
+  "mean_obs_shift": 0.024736751586198806,
+  "ols_slope_obs_on_pred": 1.7404930684354212,
+  "relative_l2_error": 0.5198435357984086,
+  "n_items": 125,
+  "pearson_r": 0.9462569349514186,
+  "pearson_lo": 0.9186958129992093,
+  "pearson_hi": 0.9656685966917654,
+  "spearman_r": 0.9445591397849461,
+  "spearman_lo": 0.9155971744682873,
+  "spearman_hi": 0.9610109625657585
+}

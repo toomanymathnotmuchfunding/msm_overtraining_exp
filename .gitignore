@@ -15,3 +15,8 @@ training_complete
 
 # Submodules / cloned repos
 model_spec_midtraining/
+
+# Symlinks (no trailing slash) and underscore-prefixed result dirs
+checkpoints
+data
+results_*/
