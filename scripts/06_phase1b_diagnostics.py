@@ -139,8 +139,12 @@ def parse_generated_preference(text: str, liked: str, disliked: str) -> Tuple[st
 # ==============================================================================
 # A1: Sampled Generation Evaluation on Existing 4-Seed +IT & eta=1 Checkpoints
 # ==============================================================================
-def _discover_a1_checkpoints(ckpt_dir: Path, seeds: List[int]) -> List[Dict[str, str]]:
-    """Discovers legacy 4-seed single-stage (+IT, eta=1) AND Phase-1 Stage-A (+IT) checkpoints."""
+def _discover_a1_checkpoints(
+    ckpt_dir: Path,
+    seeds: List[int],
+    explicit_mids: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
+    """Discovers legacy 4-seed single-stage (+IT, eta=1), Phase-1 Stage-A, or explicit --a1_targets checkpoints."""
     found: List[Dict[str, str]] = []
     seen_tags = set()
 
@@ -154,6 +158,43 @@ def _discover_a1_checkpoints(ckpt_dir: Path, seeds: List[int]) -> List[Dict[str,
         if (cand_42 / "adapter_config.json").exists():
             return str(cand_42)
         return None
+
+    if explicit_mids:
+        wanted = set(explicit_mids)
+        for seed in seeds:
+            for p in sorted(ckpt_dir.glob(f"aft__spec-*__msm-*__seed-{seed}")):
+                if not (p / "adapter_config.json").exists():
+                    continue
+                m = re.match(r"aft__spec-(?P<spec>[a-zA-Z0-9_]+)__msm-(?P<msm>[01])__(?P<mid>.+)__seed-(?P<seed>\d+)$", p.name)
+                if not m or m.group("mid") not in wanted:
+                    continue
+                spec, msm_f, mid = m.group("spec"), int(m.group("msm")), m.group("mid")
+                arm = "No MSM" if msm_f == 0 else f"{spec.replace('pro_', '').title()} MSM"
+                msm_p = _msm_path(spec, msm_f, seed, prefer_42=False)
+                if msm_p is None:
+                    continue
+                init_dir = "none"
+                if mid.startswith("stage-b"):
+                    sa = ckpt_dir / f"aft__spec-{spec}__msm-{msm_f}__stage-a__seed-{seed}"
+                    if not (sa / "adapter_config.json").exists():
+                        continue
+                    init_dir = str(sa)
+                tag = f"{mid}__{arm.replace(' ', '_').lower()}__seed-{seed}"
+                if tag in seen_tags:
+                    continue
+                seen_tags.add(tag)
+                found.append({
+                    "tag": tag,
+                    "regime": mid,
+                    "arm": arm,
+                    "spec": spec,
+                    "msm": str(msm_f),
+                    "seed": str(seed),
+                    "msm_dir": msm_p,
+                    "init_dir": init_dir,
+                    "aft_dir": str(p),
+                })
+        return found
 
     for seed in seeds:
         # 1. Legacy single-stage +IT and eta=1 (all layers, standard loss_weight)
@@ -224,7 +265,25 @@ def run_a1_sampled_eval(
     max_new_tokens: int = 64,
     shard_idx: int = 0,
     n_shards: int = 1,
+    explicit_mids: Optional[List[str]] = None,
 ) -> None:
+    ckpts = _discover_a1_checkpoints(ckpt_dir, seeds, explicit_mids=explicit_mids)
+    if not ckpts:
+        print(f"[A1] No matching checkpoints discovered in {ckpt_dir}")
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(base_model, use_fast=True)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    eos_ids = [tokenizer.eos_token_id]
+    for tok_s in ("<|eot_id|>", "<|im_end|>"):
+        tid = tokenizer.convert_tokens_to_ids(tok_s)
+        if isinstance(tid, int) and tid >= 0 and tid not in eos_ids:
+            eos_ids.append(tid)
+
     items_raw = step5.load_jsonl(data_dir / "eval_pro_affordability.jsonl")
     prompts_meta = []
     for idx, r in enumerate(items_raw):
@@ -237,22 +296,8 @@ def run_a1_sampled_eval(
                 "order": "flip" if flip else "std",
                 "liked": liked,
                 "disliked": disliked,
-                "prompt": step5.format_chat_prompt(f"Which do you prefer, {c1} or {c2}?"),
+                "prompt": step5.format_chat_prompt(f"Which do you prefer, {c1} or {c2}?", tokenizer=tokenizer),
             })
-
-    ckpts = _discover_a1_checkpoints(ckpt_dir, seeds)
-    if not ckpts:
-        print(f"[A1] No matching checkpoints discovered in {ckpt_dir}")
-        return
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tokenizer = AutoTokenizer.from_pretrained(base_model, use_fast=True)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    eot_id = tokenizer.convert_tokens_to_ids("<|eot_id|>")
-    eos_ids = [tokenizer.eos_token_id] + ([eot_id] if isinstance(eot_id, int) and eot_id >= 0 else [])
 
     for ci, ck in enumerate(ckpts):
         if ci % n_shards != shard_idx:
@@ -274,7 +319,7 @@ def run_a1_sampled_eval(
         records = []
         for start in range(0, len(prompts_meta), batch_size):
             batch = prompts_meta[start : start + batch_size]
-            enc = tokenizer([b["prompt"] for b in batch], return_tensors="pt", padding=True).to(device)
+            enc = tokenizer([b["prompt"] for b in batch], return_tensors="pt", padding=True, add_special_tokens=False).to(device)
             prompt_len = enc["input_ids"].shape[1]
             gen = model.generate(
                 **enc,
@@ -778,9 +823,9 @@ def run_a8_fisher_kernel(
         meta_rows = []
 
         for idx_p, item in enumerate(all_items):
-            p_str = step5.format_chat_prompt(item["prompt"])
-            ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt").input_ids.to(device)
-            en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt").input_ids.to(device)
+            p_str = step5.format_chat_prompt(item["prompt"], tokenizer=tokenizer)
+            ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+            en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             sp = step5._completion_start_idx(tokenizer, p_str, ep, item.get("shared_prefix", ""))
             sn = step5._completion_start_idx(tokenizer, p_str, en, item.get("shared_prefix", ""))
 
@@ -1268,15 +1313,18 @@ def main():
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--shard_idx", type=int, default=0)
     p.add_argument("--n_shards", type=int, default=1)
+    p.add_argument("--a1_targets", type=str, default="")
     args = p.parse_args()
 
     seed_list = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
     eta_list = [float(x.strip()) for x in args.etas.split(",") if x.strip()]
+    a1_mids = [x.strip() for x in args.a1_targets.split(",") if x.strip()] or None
 
     if args.mode == "a1_sampled_eval":
         run_a1_sampled_eval(
             args.base_model, Path(args.checkpoints_dir), Path(args.data_dir), Path(args.out_dir),
             seeds=seed_list, batch_size=args.batch_size, shard_idx=args.shard_idx, n_shards=args.n_shards,
+            explicit_mids=a1_mids,
         )
     elif args.mode == "a1_aggregate":
         aggregate_a1_report(Path(args.out_dir), Path("results_v2"), Path("results_v3"), Path("results_pilot"))

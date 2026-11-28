@@ -69,8 +69,16 @@ LLAMA3_CHAT_TEMPLATE = (
 )
 
 
-def _prompt_wrapper(prompt: str, use_chat_template: bool) -> str:
+def _prompt_wrapper(prompt: str, use_chat_template: bool, tokenizer=None) -> str:
     if use_chat_template:
+        if tokenizer is not None:
+            if getattr(tokenizer, "chat_template", None) is None:
+                tokenizer.chat_template = LLAMA3_CHAT_TEMPLATE
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         return (
             f"<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|>"
             f"<|start_header_id|>assistant<|end_header_id|>\n\n"
@@ -91,19 +99,20 @@ def compute_completion_logp(
     Computes (sum_logp, mean_logp, n_scored_tokens) strictly over response tokens
     following `prompt_str + shared_prefix` (E3).
     """
-    prompt_str = _prompt_wrapper(prompt, use_chat_template)
+    prompt_str = _prompt_wrapper(prompt, use_chat_template, tokenizer=tokenizer)
     resp_clean = response.lstrip()
     resp_str = resp_clean if use_chat_template else f" {resp_clean}"
     full_str = prompt_str + resp_str
+    add_spec = not use_chat_template
 
-    enc_prompt = tokenizer(prompt_str, return_tensors="pt").input_ids.to(model.device)
-    enc_full = tokenizer(full_str, return_tensors="pt").input_ids.to(model.device)
+    enc_prompt = tokenizer(prompt_str, return_tensors="pt", add_special_tokens=add_spec).input_ids.to(model.device)
+    enc_full = tokenizer(full_str, return_tensors="pt", add_special_tokens=add_spec).input_ids.to(model.device)
     start_idx = int(enc_prompt.shape[1])
 
     if shared_prefix:
         pref_clean = shared_prefix.lstrip()
         pref_str = prompt_str + (pref_clean if use_chat_template else f" {pref_clean}")
-        enc_pref = tokenizer(pref_str, return_tensors="pt").input_ids.to(model.device)
+        enc_pref = tokenizer(pref_str, return_tensors="pt", add_special_tokens=add_spec).input_ids.to(model.device)
         # Advance start_idx only across tokens that match identically in enc_full (BPE-safe)
         max_match = min(int(enc_pref.shape[1]), int(enc_full.shape[1]) - 1)
         matched = start_idx

@@ -20,3 +20,4 @@ model_spec_midtraining/
 checkpoints
 data
 results_*/
+checkpoints_qwen

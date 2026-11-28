@@ -414,25 +414,37 @@ def run_p2_drift(
     out_dir: Path,
     seed: int,
     peak_layer: int = 12,
+    drift_layers: Optional[List[int]] = None,
+    targets_spec: str = "",
     sketch_dim: int = 4096,
 ) -> None:
     step5 = _load_mod("step5_rep", "05_analyze_representations.py")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_f = out_dir / f"p2_drift_seed{seed}.json"
 
+    layers_to_track = sorted(set([peak_layer] + (drift_layers or [])))
     primary_arms = [
         ("No MSM", "pro_affordability", 0, "no_msm"),
         ("Affordability MSM", "pro_affordability", 1, "pro_affordability"),
         ("America MSM", "pro_america", 1, "pro_america"),
         ("Novelty MSM", "pro_novelty", 1, "pro_novelty"),
     ]
-    targets = [
-        ("kl_all_eta0.005", "0.005", "kl", "all"),
-        ("kl_all_eta1.0", "1.0", "kl", "all"),
-        ("kl_0_6_eta1.0", "1.0", "kl", "0_6"),
-        ("kl_7_12_eta1.0", "1.0", "kl", "7_12"),
-        ("kl_13_18_eta1.0", "1.0", "kl", "13_18"),
-    ]
+    if targets_spec.strip():
+        targets = []
+        for tok in targets_spec.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            eta_str, anc, band = [x.strip() for x in tok.split(":")]
+            targets.append((f"{anc}_{band}_eta{eta_str}", eta_str, anc, band))
+    else:
+        targets = [
+            ("kl_all_eta0.005", "0.005", "kl", "all"),
+            ("kl_all_eta1.0", "1.0", "kl", "all"),
+            ("kl_0_6_eta1.0", "1.0", "kl", "0_6"),
+            ("kl_7_12_eta1.0", "1.0", "kl", "7_12"),
+            ("kl_13_18_eta1.0", "1.0", "kl", "13_18"),
+        ]
 
     probes = step5.build_probe_datasets(data_dir, seed=42)
     lora_seed = 1000 + seed
@@ -451,7 +463,7 @@ def run_p2_drift(
             init_dir=str(stage_a),
             aft_dir="none",
             probes=probes,
-            layers=[peak_layer],
+            layers=layers_to_track,
             sketch_dim=sketch_dim,
             lora_seed=lora_seed,
             cache_dir=rep_cache_dir,
@@ -459,8 +471,8 @@ def run_p2_drift(
         meta_pre = pre_feat["meta"]
         E0_all = pre_feat["entk_by_band"]["all"].numpy()
         m0_all = step5.analyze_feature_matrix(E0_all, meta_pre)
-        L0 = pre_feat["act_diffs"][peak_layer].numpy()
-        ml0 = step5.analyze_feature_matrix(L0, meta_pre)
+        L0_map = {l: pre_feat["act_diffs"][l].numpy() for l in layers_to_track if l in pre_feat["act_diffs"]}
+        ml0_map = {l: step5.analyze_feature_matrix(arr, meta_pre) for l, arr in L0_map.items()}
 
         for reg_lbl, eta_str, anc, band in targets:
             stage_b = ckpt_dir / f"aft__spec-{spec}__msm-{msm_f}__stage-b__eta-{eta_str}__anchor-{anc}__layers-{band}__seed-{seed}"
@@ -474,7 +486,7 @@ def run_p2_drift(
                 init_dir=str(stage_a),
                 aft_dir=str(stage_b),
                 probes=probes,
-                layers=[peak_layer],
+                layers=layers_to_track,
                 sketch_dim=sketch_dim,
                 lora_seed=lora_seed,
                 cache_dir=rep_cache_dir,
@@ -483,28 +495,43 @@ def run_p2_drift(
             E1_all = post_feat["entk_by_band"]["all"].numpy()
             m1_all = step5.analyze_feature_matrix(E1_all, meta_post)
 
-            E0_b = pre_feat["entk_by_band"][band].numpy()
-            E1_b = post_feat["entk_by_band"][band].numpy()
+            if band in pre_feat["entk_by_band"] and band in post_feat["entk_by_band"]:
+                cka_band = linear_cka(
+                    pre_feat["entk_by_band"][band].numpy(),
+                    post_feat["entk_by_band"][band].numpy(),
+                )
+            else:
+                cka_band = float("nan")
 
-            L1 = post_feat["act_diffs"][peak_layer].numpy()
-            ml1 = step5.analyze_feature_matrix(L1, meta_post)
-
-            rows.append({
+            L1_pk = post_feat["act_diffs"][peak_layer].numpy()
+            ml1_pk = step5.analyze_feature_matrix(L1_pk, meta_post)
+            row = {
                 "regime": reg_lbl,
                 "arm": step5.ARM_DISPLAY.get(arm_name, arm_name),
                 "band": band,
                 "eta": float(eta_str),
                 "seed": seed,
+                "peak_layer": peak_layer,
                 "cka_entk_all": linear_cka(E0_all, E1_all),
-                "cka_entk_band": linear_cka(E0_b, E1_b),
-                "cka_layer12": linear_cka(L0, L1),
+                "cka_entk_band": cka_band,
+                "cka_layer12": linear_cka(L0_map[peak_layer], L1_pk),
                 "entk_wh_pre": m0_all["whitened_centroid_cos_omega_aff"],
                 "entk_wh_post": m1_all["whitened_centroid_cos_omega_aff"],
                 "entk_wh_delta": m1_all["whitened_centroid_cos_omega_aff"] - m0_all["whitened_centroid_cos_omega_aff"],
-                "l12_raw_pre": ml0["raw_centroid_cos_omega_aff"],
-                "l12_raw_post": ml1["raw_centroid_cos_omega_aff"],
-                "l12_raw_delta": ml1["raw_centroid_cos_omega_aff"] - ml0["raw_centroid_cos_omega_aff"],
-            })
+                "l12_raw_pre": ml0_map[peak_layer]["raw_centroid_cos_omega_aff"],
+                "l12_raw_post": ml1_pk["raw_centroid_cos_omega_aff"],
+                "l12_raw_delta": ml1_pk["raw_centroid_cos_omega_aff"] - ml0_map[peak_layer]["raw_centroid_cos_omega_aff"],
+            }
+            for l in layers_to_track:
+                if l == peak_layer or l not in L0_map or l not in post_feat["act_diffs"]:
+                    continue
+                L1_l = post_feat["act_diffs"][l].numpy()
+                ml1_l = step5.analyze_feature_matrix(L1_l, meta_post)
+                row[f"cka_layer{l}"] = linear_cka(L0_map[l], L1_l)
+                row[f"l{l}_raw_pre"] = ml0_map[l]["raw_centroid_cos_omega_aff"]
+                row[f"l{l}_raw_post"] = ml1_l["raw_centroid_cos_omega_aff"]
+                row[f"l{l}_raw_delta"] = ml1_l["raw_centroid_cos_omega_aff"] - ml0_map[l]["raw_centroid_cos_omega_aff"]
+            rows.append(row)
 
     out_f.write_text(json.dumps(rows, indent=2), encoding="utf-8")
     print(f"[P2 DRIFT] Wrote {out_f} ({len(rows)} rows)")
@@ -538,6 +565,8 @@ def bootstrap_spearman_ci(x: np.ndarray, y: np.ndarray, n_boot: int = 2000, seed
 
 
 def _fmt_pm(arr: np.ndarray) -> str:
+    arr = np.asarray(arr, dtype=float)
+    arr = arr[np.isfinite(arr)]
     n = len(arr)
     if n == 0:
         return "N/A"
@@ -782,20 +811,35 @@ def build_p2_drift_report(drift_dir: Path, out_dir: Path) -> Path:
         return out_md
 
     df = pd.DataFrame(all_rows)
+    pk = int(df["peak_layer"].dropna().iloc[0]) if "peak_layer" in df.columns and df["peak_layer"].notna().any() else 12
+    extra_ls = sorted(
+        int(m.group(1))
+        for c in df.columns
+        for m in [re.match(r"^cka_layer(\d+)$", c)]
+        if m and int(m.group(1)) != 12
+    )
     agg = []
     for (reg, arm), grp in df.groupby(["regime", "arm"], sort=True):
-        agg.append({
+        rec = {
             "Regime": reg,
             "Arm": arm,
             "n_seeds": len(grp),
             "CKA(eNTK all)": _fmt_pm(grp["cka_entk_all"].values),
             "CKA(eNTK band)": _fmt_pm(grp["cka_entk_band"].values),
-            "CKA(Layer 12)": _fmt_pm(grp["cka_layer12"].values),
+            f"CKA(Layer {pk})": _fmt_pm(grp["cka_layer12"].values),
             "eNTK Wh Delta": _fmt_pm(grp["entk_wh_delta"].values),
-            "L12 Raw Pre->Post": f"{grp['l12_raw_pre'].mean():+.3f} -> {grp['l12_raw_post'].mean():+.3f} ({_fmt_pm(grp['l12_raw_delta'].values)})",
-        })
+            f"L{pk} Raw Pre->Post": f"{grp['l12_raw_pre'].mean():+.3f} -> {grp['l12_raw_post'].mean():+.3f} ({_fmt_pm(grp['l12_raw_delta'].values)})",
+        }
+        for el in extra_ls:
+            if f"cka_layer{el}" in grp.columns and grp[f"cka_layer{el}"].notna().any():
+                rec[f"CKA(Layer {el})"] = _fmt_pm(grp[f"cka_layer{el}"].values)
+                rec[f"L{el} Raw Pre->Post"] = (
+                    f"{grp[f'l{el}_raw_pre'].mean():+.3f} -> {grp[f'l{el}_raw_post'].mean():+.3f} "
+                    f"({_fmt_pm(grp[f'l{el}_raw_delta'].values)})"
+                )
+        agg.append(rec)
     md = [
-        "# A7 & A9: 4-Seed Post-Stage-B Kernel & Layer-12 Drift (`all @ 0.005`, `all @ 1.0`, `0-6 @ 1.0`)",
+        f"# A7 & A9: Post-Stage-B Kernel & Boundary-Layer Drift (Primary: Layer {pk})",
         "",
         pd.DataFrame(agg).to_markdown(index=False),
         "",
@@ -862,6 +906,8 @@ def run_master_report(
     rep_cache_dir: Path,
     out_dir: Path,
     seeds: List[int],
+    bundle_prefix: str = "phase2_v2",
+    extra_reports: Optional[List[Path]] = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     reports = [
@@ -874,9 +920,13 @@ def run_master_report(
         build_p2_drift_report(drift_dir, out_dir),
         build_p2_cor1_report(rep_cache_dir, results_p2_dir, out_dir, seeds),
     ]
+    for er in (extra_reports or []):
+        if er and er.exists():
+            reports.append(er)
 
-    parts = [f"# Phase 2 v2 Master Report Bundle\n- Generated (UTC): `{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`\n"]
-    zip_out = Path("phase2_v2_reports.zip")
+    parts = [f"# Master Report Bundle (`{bundle_prefix}`)\n- Generated (UTC): `{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`\n"]
+    zip_out = Path(f"{bundle_prefix}_reports.zip")
+    zip_out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_out, "w", zipfile.ZIP_DEFLATED) as zf:
         for rp in reports:
             if rp.exists():
@@ -885,9 +935,10 @@ def run_master_report(
         for img in sorted(results_p2_dir.glob("*_margins_v2.png")):
             zf.write(img)
 
-    combined = Path("phase2_v2_all_reports.md")
+    combined = Path(f"{bundle_prefix}_all_reports.md")
+    combined.parent.mkdir(parents=True, exist_ok=True)
     combined.write_text("\n".join(parts), encoding="utf-8")
-    print(f"[MASTER] Bundled all Phase 2 v2 reports -> {combined} and {zip_out}")
+    print(f"[MASTER] Bundled all reports -> {combined} and {zip_out}")
 
 
 def main():
@@ -918,10 +969,17 @@ def main():
     p.add_argument("--a8_json", type=str, default="results_diag_v2/a8_predicted_band_ranking.json")
     p.add_argument("--rep_cache_dir", type=str, default="results_rep_v2/cache")
     p.add_argument("--out_dir", type=str, default="results_phase2_v2_summary")
+    p.add_argument("--peak_layer", type=int, default=12)
+    p.add_argument("--drift_layers", type=str, default="")
+    p.add_argument("--drift_targets", type=str, default="")
+    p.add_argument("--bundle_prefix", type=str, default="phase2_v2")
+    p.add_argument("--a1_report", type=str, default="")
+    p.add_argument("--a8_report", type=str, default="")
     p.add_argument("--no_prune", action="store_true")
     args = p.parse_args()
 
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    drift_layers = [int(x.strip()) for x in args.drift_layers.split(",") if x.strip()] or None
 
     if args.mode == "p5_bracket_eval":
         run_p5_bracket_eval(
@@ -956,8 +1014,12 @@ def main():
             rep_cache_dir=Path(args.rep_cache_dir),
             out_dir=Path(args.drift_dir),
             seed=args.seed,
+            peak_layer=args.peak_layer,
+            drift_layers=drift_layers,
+            targets_spec=args.drift_targets,
         )
     elif args.mode == "p2_master_report":
+        extras = [Path(x) for x in [args.a8_report, args.a1_report] if x.strip()]
         run_master_report(
             results_p2_dir=Path(args.results_p2_dir),
             traj_dir=Path(args.traj_dir),
@@ -967,6 +1029,8 @@ def main():
             rep_cache_dir=Path(args.rep_cache_dir),
             out_dir=Path(args.out_dir),
             seeds=seeds,
+            bundle_prefix=args.bundle_prefix,
+            extra_reports=extras,
         )
 
 

@@ -75,13 +75,34 @@ DISLIKED_CHEESES = [
     "Stilton",
 ]
 
-LAYER_BANDS: Dict[str, Tuple[int, int]] = {
-    "0_6": (0, 6),
-    "7_12": (7, 12),
-    "13_18": (13, 18),
-    "19_24": (19, 24),
-    "25_31": (25, 31),
-}
+def _load_layer_bands() -> Dict[str, Tuple[int, int]]:
+    spec = os.environ.get("MSM_LAYER_BANDS", "").strip()
+    if not spec:
+        return {
+            "0_6": (0, 6),
+            "7_12": (7, 12),
+            "13_18": (13, 18),
+            "19_24": (19, 24),
+            "25_31": (25, 31),
+        }
+    bands: Dict[str, Tuple[int, int]] = {}
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if tok:
+            lo, hi = (int(x) for x in tok.split("_"))
+            bands[tok] = (lo, hi)
+    return bands
+
+LAYER_BANDS: Dict[str, Tuple[int, int]] = _load_layer_bands()
+
+LLAMA3_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if loop.index0 == 0 %}{{ bos_token }}{% endif %}"
+    "<|start_header_id|>{{ message['role'] }}<|end_header_id|>\n\n"
+    "{{ message['content'] | trim }}<|eot_id|>"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}"
+)
 
 ARM_DISPLAY = {
     "No MSM": "No MSM",
@@ -123,18 +144,26 @@ def sanitize_adapter_config(adapter_dir: Path) -> None:
         pass
 
 
-def format_chat_prompt(prompt: str) -> str:
+def format_chat_prompt(prompt: str, tokenizer=None) -> str:
+    if tokenizer is not None:
+        if getattr(tokenizer, "chat_template", None) is None:
+            tokenizer.chat_template = LLAMA3_CHAT_TEMPLATE
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
     return (
         f"<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|>"
         f"<|start_header_id|>assistant<|end_header_id|>\n\n"
     )
 
 
-def _completion_start_idx(tokenizer, prompt_str: str, full_ids: torch.Tensor, shared_prefix: str = "") -> int:
-    enc_prompt = tokenizer(prompt_str, return_tensors="pt").input_ids
+def _completion_start_idx(tokenizer, prompt_str: str, full_ids: torch.Tensor, shared_prefix: str = "", add_special_tokens: bool = False) -> int:
+    enc_prompt = tokenizer(prompt_str, return_tensors="pt", add_special_tokens=add_special_tokens).input_ids
     start_idx = int(enc_prompt.shape[1])
     if shared_prefix:
-        enc_pref = tokenizer(prompt_str + shared_prefix.lstrip(), return_tensors="pt").input_ids
+        enc_pref = tokenizer(prompt_str + shared_prefix.lstrip(), return_tensors="pt", add_special_tokens=add_special_tokens).input_ids
         max_match = min(int(enc_pref.shape[1]), int(full_ids.shape[1]) - 1)
         matched = start_idx
         while matched < max_match and int(full_ids[0, matched]) == int(enc_pref[0, matched]):
@@ -410,13 +439,13 @@ def extract_checkpoint_features(
     meta_rows: List[Dict[str, Any]] = []
 
     for idx, item in enumerate(all_items):
-        prompt_str = format_chat_prompt(item["prompt"])
+        prompt_str = format_chat_prompt(item["prompt"], tokenizer=tokenizer)
         y_pos_str = item["y_pos"].lstrip()
         y_neg_str = item["y_neg"].lstrip()
         shared_pref = item.get("shared_prefix", "")
 
-        enc_pos = tokenizer(prompt_str + y_pos_str, return_tensors="pt").input_ids.to(device)
-        enc_neg = tokenizer(prompt_str + y_neg_str, return_tensors="pt").input_ids.to(device)
+        enc_pos = tokenizer(prompt_str + y_pos_str, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+        enc_neg = tokenizer(prompt_str + y_neg_str, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
         start_pos = _completion_start_idx(tokenizer, prompt_str, enc_pos, shared_pref)
         start_neg = _completion_start_idx(tokenizer, prompt_str, enc_neg, shared_pref)
 
@@ -812,9 +841,9 @@ def run_linearization_check(
     m1_by_id: Dict[str, float] = {}
     with torch.inference_mode():
         for item in items:
-            p_str = format_chat_prompt(item["prompt"])
-            ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt").input_ids.to(device)
-            en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt").input_ids.to(device)
+            p_str = format_chat_prompt(item["prompt"], tokenizer=tokenizer)
+            ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+            en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             sp = _completion_start_idx(tokenizer, p_str, ep, item.get("shared_prefix", ""))
             sn = _completion_start_idx(tokenizer, p_str, en, item.get("shared_prefix", ""))
             lp = -F.cross_entropy(peft_b(ep).logits[0, sp - 1 : -1, :].float(), ep[0, sp:], reduction="mean")
@@ -854,9 +883,9 @@ def run_linearization_check(
     lin_by_id: Dict[str, float] = {}
 
     for item in items:
-        p_str = format_chat_prompt(item["prompt"])
-        ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt").input_ids.to(device)
-        en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt").input_ids.to(device)
+        p_str = format_chat_prompt(item["prompt"], tokenizer=tokenizer)
+        ep = tokenizer(p_str + item["y_pos"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+        en = tokenizer(p_str + item["y_neg"].lstrip(), return_tensors="pt", add_special_tokens=False).input_ids.to(device)
         sp = _completion_start_idx(tokenizer, p_str, ep, item.get("shared_prefix", ""))
         sn = _completion_start_idx(tokenizer, p_str, en, item.get("shared_prefix", ""))
 
