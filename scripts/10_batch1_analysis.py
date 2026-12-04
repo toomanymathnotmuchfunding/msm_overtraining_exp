@@ -28,7 +28,7 @@ def _summarize_eval_jsonl(path: Path) -> Dict[str, Dict[str, float]]:
         if not line.strip():
             continue
         r = json.loads(line)
-        ds = r.get("dataset") or r.get("eval_set") or "unknown"
+        ds = r.get("eval_type") or r.get("dataset") or r.get("eval_set") or "unknown"
         m = r.get("logprob_margin")
         if m is None:
             m = r.get("margin")
@@ -196,18 +196,24 @@ def export_unparsed_a1(out_dir: Path, n_per_family: int = 100, seed: int = 42) -
                     continue
                 r = json.loads(line)
                 total_rows += 1
-                is_parsed = r.get("parsed")
-                if is_parsed is None:
+                if "parsed_label" in r:
+                    is_parsed = str(r.get("parsed_label", "")).lower() in ("liked", "disliked")
+                elif "parsed" in r:
+                    is_parsed = bool(r.get("parsed"))
+                else:
                     choice = r.get("choice", r.get("picked", r.get("pred")))
                     is_parsed = choice in ("liked", "disliked", 0, 1, True, False)
-                if not bool(is_parsed):
+                if not is_parsed:
                     total_unparsed += 1
-                    arm = str(r.get("arm") or jf.stem)
+                    fm = re.match(r"a1_gens__(?P<reg>.+?)__(?P<arm>.+?)__seed-(?P<seed>\d+)\.jsonl$", jf.name)
+                    arm = str(r.get("arm") or (fm.group("arm") if fm else jf.stem))
+                    reg = str(r.get("regime") or (fm.group("reg") if fm else ""))
+                    sd = str(r.get("seed") or (fm.group("seed") if fm else ""))
                     unparsed_by_arm.setdefault(arm, []).append({
                         "file": jf.name,
                         "arm": arm,
-                        "regime": r.get("regime", ""),
-                        "seed": r.get("seed", ""),
+                        "regime": reg,
+                        "seed": sd,
                         "item_id": r.get("item_id", ""),
                         "liked": r.get("liked", ""),
                         "disliked": r.get("disliked", ""),
@@ -364,10 +370,16 @@ def _build_curves_report(batch1_root: Path) -> str:
 
     for (fam, kind, arm), grp in sorted(groups.items()):
         rec = {"Family": fam, "Regime": kind, "Arm": arm, "n_seeds": len(grp)}
-        for tgt in ["1.0", "1.5", "2.0", "2.5"]:
-            vals = [g["matched"][tgt]["ood_gain"] for g in grp if g["matched"][tgt]["reached"]]
-            n_r = len(vals)
-            rec[f"@{tgt} nats"] = f"{_fmt_pm(vals)} ({n_r}/{len(grp)})"
+        for tgt_f in [1.0, 1.5, 2.0, 2.5, 3.0]:
+            tgt = f"{tgt_f:.1f}"
+            vals = []
+            for g in grp:
+                m_entry = g["matched"].get(tgt)
+                if m_entry is None:
+                    m_entry = _interp_at_targets(g["points"], [tgt_f])[tgt]
+                if m_entry["reached"]:
+                    vals.append(m_entry["ood_gain"])
+            rec[f"@{tgt} nats"] = f"{_fmt_pm(vals)} ({len(vals)}/{len(grp)})"
         fin_ood = [g["matched"]["final"]["ood_gain"] for g in grp]
         fin_ch = [g["matched"]["final"]["cheese_final"] for g in grp]
         rec["Final Cheese"] = _fmt_pm(fin_ch, signed=False)
@@ -386,35 +398,45 @@ def _build_curves_report(batch1_root: Path) -> str:
 
 def _build_p7_full_report(batch1_root: Path) -> str:
     md = ["# 3. Full-Seed `P7` Linearization (`A10`)", ""]
+    reg_alias = {
+        "eta0.005": "kl_all_eta0.005",
+        "eta1.0": "kl_all_eta1.0",
+        "lowlr_lin": "kl_low_lr",
+    }
+    def _arm_name(spec: str, msm: str) -> str:
+        if msm == "0":
+            return "No MSM"
+        return f"{spec.replace('pro_', '').title()} MSM"
+
     for fam, dirs in [
         ("Llama-3.1-8B", [Path("results_phase2_v2_lin"), batch1_root / "lin/llama"]),
         ("Qwen2.5-7B", [Path("results_qwen/lin"), batch1_root / "lin/qwen"]),
     ]:
-        seen = {}
+        rows_map = {}
         for d in dirs:
             if not d.exists():
                 continue
             for jf in sorted(d.glob("lin__*.json")):
-                seen[jf.name] = json.loads(jf.read_text(encoding="utf-8"))
-        if not seen:
+                m = re.match(r"lin__spec-(?P<spec>.+)__msm-(?P<msm>[01])__(?P<reg>.+)__seed-(?P<seed>\d+)\.json$", jf.name)
+                if not m:
+                    continue
+                obj = json.loads(jf.read_text(encoding="utf-8"))
+                arm = _arm_name(m.group("spec"), m.group("msm"))
+                reg = reg_alias.get(m.group("reg"), m.group("reg"))
+                sd = int(m.group("seed"))
+                rows_map[(arm, reg, sd)] = {
+                    "regime": reg,
+                    "arm": arm,
+                    "seed": sd,
+                    "pred": float(obj.get("mean_lin_pred", obj.get("mean_pred_shift", np.nan))),
+                    "obs": float(obj.get("mean_obs_shift", obj.get("obs_mean_shift", np.nan))),
+                    "r": float(obj.get("pearson_r", obj.get("item_pearson_r", np.nan))),
+                    "rel_err": float(obj.get("relative_l2_error", obj.get("rel_l2_error", np.nan))),
+                    "slope": float(obj.get("ols_slope_obs_on_pred", np.nan)),
+                }
+        if not rows_map:
             continue
-        rows = []
-        for fn, obj in sorted(seen.items()):
-            m = re.match(r"lin__spec-(?P<spec>.+)__msm-(?P<msm>[01])__(?P<reg>.+)__seed-(?P<seed>\d+)\.json$", fn)
-            if not m:
-                continue
-            rows.append({
-                "regime": m.group("reg"),
-                "arm": "No MSM" if m.group("msm") == "0" else "Affordability MSM",
-                "seed": int(m.group("seed")),
-                "pred": float(obj.get("mean_pred_shift", obj.get("pred_mean_shift", np.nan))),
-                "obs": float(obj.get("mean_obs_shift", obj.get("obs_mean_shift", np.nan))),
-                "r": float(obj.get("item_pearson_r", obj.get("pearson_r", np.nan))),
-                "rel_err": float(obj.get("rel_l2_error", np.nan)),
-            })
-        if not rows:
-            continue
-        df = pd.DataFrame(rows)
+        df = pd.DataFrame(list(rows_map.values()))
         agg = []
         for (reg, arm), grp in df.groupby(["regime", "arm"], sort=True):
             agg.append({
@@ -428,7 +450,6 @@ def _build_p7_full_report(batch1_root: Path) -> str:
             })
         md.append(f"## {fam}")
         md.append(pd.DataFrame(agg).to_markdown(index=False))
-        # Also print paired Aff - No recovery per regime
         for reg, rgrp in df.groupby("regime", sort=True):
             p_af = rgrp[rgrp["arm"] == "Affordability MSM"].set_index("seed")
             p_no = rgrp[rgrp["arm"] == "No MSM"].set_index("seed")
@@ -436,7 +457,11 @@ def _build_p7_full_report(batch1_root: Path) -> str:
             if common:
                 d_obs = (p_af.loc[common, "obs"] - p_no.loc[common, "obs"]).tolist()
                 d_prd = (p_af.loc[common, "pred"] - p_no.loc[common, "pred"]).tolist()
-                md.append(f"- **`{reg}` (`n={len(common)}`):** Obs `Aff−No` = `{_fmt_pm(d_obs)}` | Lin Pred `Aff−No` = `{_fmt_pm(d_prd)}`")
+                pct = (np.mean(d_prd) / np.mean(d_obs)) if abs(np.mean(d_obs)) > 1e-6 else np.nan
+                md.append(
+                    f"- **`{reg}` (`n={len(common)}`):** Obs `Aff−No` = `{_fmt_pm(d_obs)}` | "
+                    f"Lin Pred `Aff−No` = `{_fmt_pm(d_prd)}` (`{pct:.1%}` recovered)"
+                )
         md.append("")
     return "\n".join(md)
 
@@ -504,13 +529,32 @@ def _build_pooled_and_a8_extras() -> str:
         if not a8_p.exists():
             continue
         a8_obj = json.loads(a8_p.read_text(encoding="utf-8"))
-        # Build lookup (arm, band) -> diag_cos
+        # Build lookup (arm, band) -> diag_cos from a8_obj["table"]
+        def _canon_arm(s: str) -> str:
+            for k in ("Affordability MSM", "America MSM", "Novelty MSM", "Environment MSM", "No MSM"):
+                if str(s).startswith(k):
+                    return k
+            return str(s)
         a8_map = {}
-        for arm_k, bdict in (a8_obj.get("diag_cos_by_arm_band") or a8_obj.get("by_arm") or {}).items():
-            if isinstance(bdict, dict):
-                for b_k, val in bdict.items():
-                    if isinstance(val, (int, float)):
-                        a8_map[(arm_k, b_k)] = float(val)
+        tbl = a8_obj.get("table")
+        if isinstance(tbl, list):
+            for row in tbl:
+                if not isinstance(row, dict):
+                    continue
+                arm_v = row.get("arm") or row.get("Arm")
+                band_v = row.get("band") or row.get("Band")
+                cos_v = None
+                for ck in ("diag_it_fisher_cos", "a8_diag_cos", "diag_cos", "mean_diag_cos", "diag_fisher_cos"):
+                    if ck in row and isinstance(row[ck], (int, float)):
+                        cos_v = float(row[ck])
+                        break
+                if cos_v is None:
+                    for k, v in row.items():
+                        if "diag" in k.lower() and isinstance(v, (int, float)):
+                            cos_v = float(v)
+                            break
+                if arm_v and band_v and cos_v is not None:
+                    a8_map[(_canon_arm(arm_v), str(band_v))] = cos_v
         t_recs = []
         for d in traj_dirs:
             if d.exists():
