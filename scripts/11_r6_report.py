@@ -127,7 +127,7 @@ def main():
                 ev = _summarize_eval(ep)
                 sa = sa_cache[s]
                 og = ev["pro_affordability"]["margin"] - sa["pro_affordability"]["margin"]
-                ag = ev["pro_america"]["margin"] - sa["pro_america"]["margin"]
+                ag = (ev["pro_america"]["margin"] - sa["pro_america"]["margin"]) if ("pro_america" in ev and "pro_america" in sa) else float("nan")
                 st_p = ckpt_dir / f"aft__spec-pro_affordability__msm-0__stage-b-l2-{lam}__eta-1.0__anchor-kl__layers-all__seed-{s}/stage_a_l2_stats.json"
                 fsq = json.loads(st_p.read_text())["final_delta_w_frob_sq"] if st_p.exists() else float("nan")
 
@@ -212,7 +212,7 @@ def main():
                 "Cheese Margin": f"{ev['cheese_omega']['margin']:+.3f}",
                 "Cheese Acc": f"{ev['cheese_omega']['acc']*100:.0f}%",
                 "OOD Gain (seed 42)": f"{ev['pro_affordability']['margin'] - sa['pro_affordability']['margin']:+.4f}",
-                "pro_america Δ": f"{ev['pro_america']['margin'] - sa['pro_america']['margin']:+.3f}",
+                "pro_america Δ": (f"{ev['pro_america']['margin'] - sa['pro_america']['margin']:+.3f}" if ("pro_america" in ev and "pro_america" in sa) else "N/A"),
             })
     if pil_rows:
         md.append("## Full 6-Lambda Seed-42 Pilot Curve (Reference Only)")
