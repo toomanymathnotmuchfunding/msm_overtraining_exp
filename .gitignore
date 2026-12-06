@@ -25,3 +25,4 @@ checkpoints_qwen/
 *.safetensors
 *.bin
 *.pt
+.DS_Store
