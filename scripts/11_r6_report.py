@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-LOCKED_LAMBDAS = ["2e-3", "1e-2", "5e-2"]
+LOCKED_LAMBDAS = ["2e-3", "1e-2", "5e-2", "2e-1"]  # 2e-1 is post-lock high-penalty extension (lam_eff=3.2)
 PILOT_LAMBDAS = ["1e-4", "5e-4", "2e-3", "1e-2", "5e-2", "2e-1"]
 
 
